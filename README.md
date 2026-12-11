@@ -353,6 +353,36 @@ Optional custom install root:
 bash install.sh ~/.local
 ```
 
+### 7) Docker cross-builds (Windows, Linux, macOS)
+
+The `docker/` folder contains self-contained Docker build setups that produce
+release binaries for all three platforms from a Linux host (for example a WSL
+server) with nothing installed on the build machine besides Docker itself:
+
+| Build script | Dockerfile | Target | Output |
+|---|---|---|---|
+| `docker/build-windows.sh` | `Dockerfile.windows` | `x86_64-pc-windows-gnu` | `target/x86_64-pc-windows-gnu/release/comon.exe` |
+| `docker/build-linux.sh` | `Dockerfile.linux` | `x86_64-unknown-linux-musl` | `target/x86_64-unknown-linux-musl/release/comon` (static) |
+| `docker/build-macos.sh` | `Dockerfile.macos` | `x86_64-apple-darwin`, `aarch64-apple-darwin` | `target/<triple>/release/comon` (unsigned) |
+
+Run one of the scripts on the Docker host, from the repository root:
+
+```bash
+bash docker/build-windows.sh   # or: build-linux.sh, build-macos.sh
+```
+
+Each script builds its own toolchain image (Rust 1.88 plus MinGW-w64, musl,
+or zig + cargo-zigbuild + the macOS SDK) and compiles inside a throwaway
+container: dependencies and all intermediates stay inside it and are
+discarded when it exits, leaving only the final executable in `target/`.
+
+The intended flow: the repository is cloned on the Docker host (for
+example in `~/comon`), then the build script is run from the repository
+root there. See `docker/README.md` for details and verification notes.
+
+The macOS binaries are unsigned; on a Mac, clear the quarantine attribute or
+re-sign ad-hoc with `codesign --sign - comon` before first run.
+
 ## Development checks
 
 ASCII-only guardrails for docs/code/scripts:

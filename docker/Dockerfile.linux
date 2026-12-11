@@ -1,0 +1,66 @@
+# Toolchain image for building CoMon for Linux - portable static musl build.
+#
+# The image contains everything needed for the build:
+#   - Rust toolchain (>= 1.88, per Cargo.toml rust-version)
+#   - rust-std for the x86_64-unknown-linux-musl target
+#   - musl-tools (x86_64-linux-musl-gcc), required to compile the bundled
+#     SQLite (rusqlite / libsqlite3-sys "bundled") and to link statically
+#
+# The musl target produces a fully static binary with no runtime
+# dependencies: it runs on any x86_64 Linux, including the WSL2 build host.
+# This mirrors the repo's portable-release convention
+# (scripts/package-prebuilt.sh --musl).
+#
+# Built by docker/build-linux.sh; manually:
+#   docker build -t comon-linux-cross -f docker/Dockerfile.linux docker/
+
+ARG RUST_IMAGE=rust:1.88-bookworm
+FROM ${RUST_IMAGE}
+
+# musl C compiler and headers (for the bundled SQLite C sources).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends musl-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# Rust standard library for the musl target.
+RUN rustup target add x86_64-unknown-linux-musl
+
+# rustc may look for x86_64-linux-musl-gcc-ar as the archiver; if the distro
+# only ships the plain ar, expose it under the expected name.
+RUN set -eux; \
+    if ! command -v x86_64-linux-musl-gcc-ar >/dev/null 2>&1; then \
+        ln -s "$(command -v x86_64-linux-musl-ar || command -v ar)" \
+            /usr/local/bin/x86_64-linux-musl-gcc-ar; \
+    fi
+
+# Toolchain wiring:
+#   CC_x86_64_unknown_linux_musl -> C compiler used by the `cc` crate
+#                                   (bundled SQLite C sources).
+#
+# NOTE: do NOT set CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER here.
+# Verified empirically (hello-world + full project): forcing the linker to
+# x86_64-linux-musl-gcc via cargo yields binaries that segfault inside
+# musl's _start_c before main. rustc's default musl linking produces
+# working, non-PIE, statically linked executables with no loader needed.
+ENV CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
+
+# Belt-and-braces static linking (the default musl link is already static
+# non-PIE on this toolchain; +crt-static pins it explicitly). Do not add
+# -C link-arg=-no-pie: it breaks the link (startup segfault).
+ENV RUSTFLAGS="-C target-feature=+crt-static"
+
+# Keep all build state inside the container, where it is discarded with
+# --rm: cargo registry/downloads -> /tmp/cargo-home, compilation
+# intermediates -> /tmp/cargo-target. Only the final executable is copied
+# back into the repository (by docker/build-linux.sh). The paths live under
+# /tmp (world-writable) so the unprivileged container user can create them.
+ENV HOME=/tmp
+ENV CARGO_HOME=/tmp/cargo-home
+ENV CARGO_TARGET_DIR=/tmp/cargo-target
+ENV XDG_CACHE_HOME=/tmp/xdg-cache
+
+WORKDIR /src
+
+# Default command: release static build for Linux x86_64 (intermediates
+# stay inside the container; docker/build-linux.sh copies out the binary).
+CMD ["cargo", "build", "--release", "--target", "x86_64-unknown-linux-musl"]

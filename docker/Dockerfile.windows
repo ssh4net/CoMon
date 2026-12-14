@@ -1,0 +1,58 @@
+# Cross-compilation toolchain image for building CoMon (comon.exe) for
+# Windows from a Linux build host, entirely inside Docker.
+#
+# The image contains everything needed for the build:
+#   - Rust toolchain (>= 1.88, per Cargo.toml rust-version)
+#   - rust-std for the x86_64-pc-windows-gnu target
+#   - MinGW-w64 C cross-toolchain, required to compile the bundled SQLite
+#     (rusqlite / libsqlite3-sys "bundled") and used as the final linker
+#
+# Nothing is installed on the build host besides Docker itself.
+#
+# Built by docker/build-windows.sh; it can also be built manually:
+#   docker build -t comon-win-cross -f docker/Dockerfile.windows docker/
+
+ARG RUST_IMAGE=rust:1.88-bookworm
+FROM ${RUST_IMAGE}
+
+# MinGW-w64 cross toolchain: C compiler, binutils and Windows headers/libs.
+# gcc-mingw-w64-x86-64-posix pulls in binutils-mingw-w64-x86-64 and
+# mingw-w64-x86-64-dev (headers + import libraries).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gcc-mingw-w64-x86-64-posix \
+    && rm -rf /var/lib/apt/lists/*
+
+# Rust standard library for the Windows GNU target.
+RUN rustup target add x86_64-pc-windows-gnu
+
+# rustc's default archiver for x86_64-pc-windows-gnu is
+# x86_64-w64-mingw32-gcc-ar; some distros only ship the plain binutils ar.
+RUN set -eux; \
+    if ! command -v x86_64-w64-mingw32-gcc-ar >/dev/null 2>&1; then \
+        ln -s "$(command -v x86_64-w64-mingw32-ar)" /usr/local/bin/x86_64-w64-mingw32-gcc-ar; \
+    fi
+
+# Toolchain wiring for cross-compilation:
+#   CC_x86_64_pc_windows_gnu    -> C compiler used by the `cc` crate
+#                                  (bundled SQLite C sources)
+#   CARGO_TARGET_..._LINKER     -> linker driver used by rustc
+ENV CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+ENV CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+
+# Keep all build state inside the container, where it is discarded with
+# --rm: cargo registry/downloads -> /tmp/cargo-home, compilation
+# intermediates -> /tmp/cargo-target. Only the final executable is copied
+# back into the repository (by docker/build-windows.sh). The paths live
+# under /tmp (world-writable) so the unprivileged container user can create
+# them.
+ENV HOME=/tmp
+ENV CARGO_HOME=/tmp/cargo-home
+ENV CARGO_TARGET_DIR=/tmp/cargo-target
+ENV XDG_CACHE_HOME=/tmp/xdg-cache
+
+WORKDIR /src
+
+# Default command: release build for Windows x86_64 (intermediates stay
+# inside the container; docker/build-windows.sh copies out the exe).
+CMD ["cargo", "build", "--release", "--target", "x86_64-pc-windows-gnu"]

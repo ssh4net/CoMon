@@ -1,0 +1,66 @@
+# Cross-compilation toolchain image for building CoMon for macOS
+# (x86_64-apple-darwin and aarch64-apple-darwin) from a Linux build host.
+#
+# macOS cross-linking needs Apple's SDK (headers + libSystem stubs), which
+# cannot be provided by a plain Linux toolchain. This image uses:
+#   - zig (zig cc) as the cross C compiler/linker
+#   - cargo-zigbuild to wire zig into cargo/rustc for the apple-darwin
+#     targets (this also drives the `cc` crate used by bundled SQLite)
+#   - the MacOSX 11.3 SDK (phracker/MacOSX-SDKs), pointed at via SDKROOT
+#
+# The produced binaries are unsigned Mach-O executables; see docker/README.md
+# for running them on a Mac (ad-hoc codesign / Gatekeeper note).
+#
+# Built by docker/build-macos.sh; manually:
+#   docker build -t comon-macos-cross -f docker/Dockerfile.macos docker/
+
+ARG RUST_IMAGE=rust:1.88-bookworm
+FROM ${RUST_IMAGE}
+
+ARG ZIG_VERSION=0.15.1
+ARG MACOS_SDK_VERSION=11.3
+
+# Download/extract helpers.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates wget xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# zig: cross C compiler/linker. 0.15.x is the series cargo-zigbuild 0.24 is
+# tested against (zig 0.14 mis-handles SDKROOT sysroot paths for -L flags).
+# Note: since 0.15 the release asset is named zig-x86_64-linux-<ver>.
+RUN wget -qO- "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+        | tar xJ -C /opt \
+    && ln -s "/opt/zig-x86_64-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig
+
+# cargo-zigbuild (its MSRV is 1.88, matching this image's toolchain).
+RUN cargo install --locked cargo-zigbuild
+
+# Rust standard libraries for both macOS architectures.
+RUN rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+# macOS SDK: headers + libSystem stubs required by zig cc for darwin targets.
+RUN wget -qO- "https://github.com/phracker/MacOSX-SDKs/releases/download/${MACOS_SDK_VERSION}/MacOSX${MACOS_SDK_VERSION}.sdk.tar.xz" \
+        | tar xJ -C /opt
+
+# cargo-zigbuild reads SDKROOT for macOS cross-linking. 11.0 is the broadest
+# deployment target supported by this SDK and by rustc's apple-darwin std.
+ENV SDKROOT=/opt/MacOSX${MACOS_SDK_VERSION}.sdk
+ENV MACOSX_DEPLOYMENT_TARGET=11.0
+
+# The container runs as an unprivileged user (--user); keep all build state
+# in writable locations under /tmp instead of the image's /root home. It is
+# all discarded with --rm: cargo registry/downloads -> /tmp/cargo-home,
+# cargo + zigbuild intermediates -> /tmp/cargo-target, zigbuild wrapper
+# cache -> /tmp/xdg-cache. Only the final executables are copied back into
+# the repository (by docker/build-macos.sh).
+ENV HOME=/tmp
+ENV CARGO_HOME=/tmp/cargo-home
+ENV CARGO_TARGET_DIR=/tmp/cargo-target
+ENV XDG_CACHE_HOME=/tmp/xdg-cache
+
+WORKDIR /src
+
+# Default command: release build for Intel macOS (intermediates stay inside
+# the container). Other targets, e.g.:
+#   docker run ... <image> cargo zigbuild --release --target aarch64-apple-darwin
+CMD ["cargo", "zigbuild", "--release", "--target", "x86_64-apple-darwin"]
